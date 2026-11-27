@@ -4,17 +4,18 @@ I wanted Git to be the source of truth for a set of Red Hat Enterprise Linux vir
 
 The steps through the first sync are the same either way. After the virtual machines are running, I did the networking two ways. The first is the pod network I started with. The second is a Layer 2 network I added when I wanted an address I could see inside the guest. Pick the one you want. You only follow one of those sections.
 
-My cluster is `sno.dragon.internal`, OpenShift 4.22. GitLab is `git01.dragon.internal`. I sign in there with my IdM account. The YAML further down uses the project name `vm-lab` so you can paste it. On my dev servers the OpenShift project is `dragon-team1` and the GitLab project is `dragon/dragon-team1-vm`. Use your own names. I have written mine down at the end.
+My cluster is `sno.dragon.internal`, OpenShift 4.22. GitLab is `git01.dragon.internal`. I sign in there with my IdM account. The YAML further down uses the project name `vm-lab` so you can paste it. On my dev servers the tenant I stood up this way is `dragon-team2`. Use your own names. I have written mine down at the end.
 
 ## Why the name is dragon
 
-If you are confused about why I keep using `dragon`, it is only the name of my dev system. `dragon.internal` is the domain on my dev servers, and `dragon` is the GitLab group on that system. I use it so I can see which environment I am in. Anywhere you see `dragon`, `dragon.internal`, or `dragon-team1`, substitute the name of your own environment.
+If you are confused about why I keep using `dragon`, it is only the name of my dev system. `dragon.internal` is the domain on my dev servers, and `dragon` is the GitLab group on that system. I use it so I can see which environment I am in. Anywhere you see `dragon`, `dragon.internal`, or `dragon-team2`, substitute the name of your own environment.
 
 ## What I ended up with
 
-- A private GitLab group and a project in that group for one tenant.
-- `vm1` and `vm2`, created from that project.
-- `vm3` added later, by a commit and a sync.
+- A private GitLab project for one tenant, and a deploy token that can only read that project.
+- An OpenShift project, a service account in that project, and a role binding that lets the account manage objects there.
+- An Argo CD project that syncs as that service account, and one application that reads only that Git URL.
+- `vm1` and `vm2`, created from that project. `vm3` came later, by a commit and a sync.
 - A choice of network once those guests are running. I first left them on the pod network. The other way gives each guest its own address on a Layer 2 network.
 
 ## Before you start
@@ -23,7 +24,7 @@ This is what I already had running. Check the same things on your cluster before
 
 - OpenShift 4.22, with OpenShift Virtualization installed and the `HyperConverged` instance available.
 - A storage class that can do `ReadWriteOnce` block volumes. I used LVM Storage. Write the storage class name down. You will need it in the disk manifest.
-- OpenShift GitOps. The operator creates Argo CD in the `openshift-gitops` project.
+- OpenShift GitOps. The operator creates Argo CD in the `openshift-gitops` project. Section 4 turns on sync impersonation once for that instance, so each tenant syncs as its own service account.
 - A Git server the cluster can reach. My repository is private, so Argo CD needs a deploy token with `read_repository`.
 - A pull secret that can pull `registry.redhat.io/rhel9/rhel-guest-image`. The pull secret from the install is enough. I set `pullMethod: node` so the node uses it.
 
@@ -40,7 +41,9 @@ My cluster is one node, so I set `evictionStrategy: None`. It cannot live-migrat
 
 ## 1. Create the GitLab group and project
 
-I treat one tenant as four objects. I create a private GitLab group, a project inside it, an OpenShift project, and an Argo CD application that reads only that Git project and writes only that OpenShift project. The next tenant is those four objects again. I do not hand tenant users someone else's deploy token, and I do not give Argo CD a token that can read every project on the Git server.
+I treat one tenant as a set of objects I create again for the next team. A private GitLab project holds the virtual machine files. An OpenShift project holds the guests. A service account in that project is the identity Argo CD uses when it applies Git. An Argo CD project allows one Git URL, one namespace, and that service account. An application ties them together.
+
+I keep the deploy token and the service account apart. The token lets Argo CD read one GitLab project. The service account calls the OpenShift API. I do not give a person either credential. People sign in to GitLab as themselves. If they need the OpenShift console, I bind their group in that one project.
 
 I sign in to GitLab with my IdM account. If your GitLab is tied to your own directory, use that.
 
@@ -91,32 +94,14 @@ I create a new token for every project. If I revoke team1's token, team2 keeps w
 | GitLab project | `vm` | `vm` |
 | Deploy token | one `read_repository` token | a different token |
 | OpenShift project | `team1` | `team2` |
+| Service account | `team1-gitops` | `team2-gitops` |
+| Role binding | `edit` in `team1` | `edit` in `team2` |
 | Argo CD project | `team1` | `team2` |
 | Argo CD application | `team1-vms` | `team2-vms` |
 
-The label `argocd.argoproj.io/managed-by=openshift-gitops` is what lets my GitOps instance create objects in the OpenShift project. The `AppProject` is what stops that application from reading the wrong Git URL or writing into the wrong project. I apply one of these per tenant, in `openshift-gitops`:
+The label `argocd.argoproj.io/managed-by=openshift-gitops` lets the GitOps instance see the OpenShift project. The Argo CD project limits the Git URL and the namespace. The service account is who the sync runs as. I create that account before the Argo CD project, because the project names it. The steps are in [section 3](#3-create-the-openshift-project-the-service-account-and-the-login-secret) and [section 4](#4-create-the-argo-cd-project).
 
-```yaml
-apiVersion: argoproj.io/v1alpha1
-kind: AppProject
-metadata:
-  name: team1
-  namespace: openshift-gitops
-spec:
-  sourceRepos:
-    - https://git.example.com/dragon/team1/vm.git
-  destinations:
-    - namespace: team1
-      server: https://kubernetes.default.svc
-  clusterResourceWhitelist: []
-  namespaceResourceWhitelist:
-    - group: "*"
-      kind: "*"
-```
-
-I leave `clusterResourceWhitelist` empty so this application cannot create cluster-scoped objects. The namespace whitelist lets it create the virtual machines, disks, and policies in `team1`. When I create the application later, I set its project to `team1`.
-
-The break-glass Secret lives in that OpenShift project. The network policy for the path you choose lives there too. `team2` gets its own project, its own Secret, and its own policy.
+The break-glass Secret lives in that OpenShift project. The network policy for the path you choose lives there too. `team2` gets its own project, its own service account, its own Secret, and its own policy.
 
 ## 2. Add the virtual machine files
 
@@ -270,19 +255,81 @@ The claim name in `vm.yaml` matches the persistent volume claim. `vm2` uses `vm2
 
 I commit that to `main`.
 
-On my dev servers the directory is `overlay`, the namespace in the files is `dragon-team1`, and the storage class is `lvms-vg1`. The image tag `registry.redhat.io/rhel9/rhel-guest-image:9.8` is RHEL 9.8, build `1780398294`. I checked that tag on the cluster before I pinned it. My cluster's golden image was a different build, so I wanted this one called out explicitly.
+On my dev servers the directory is `overlay`, the namespace is `dragon-team2`, and the storage class is `lvms-vg1`. The image tag `registry.redhat.io/rhel9/rhel-guest-image:9.8` is RHEL 9.8, build `1780398294`. I checked that tag on the cluster before I pinned it. My cluster's golden image was a different build, so I wanted this one called out explicitly.
 
-## 3. Create the OpenShift project and the login secret
+## 3. Create the OpenShift project, the service account, and the login secret
 
-GitOps will only manage a project that is labeled for that Argo CD instance. I create the project and add the label before the first sync.
+GitOps will only manage a project that is labeled for that Argo CD instance. I create the project, label the namespace, and create the service account before the first sync.
 
-The samples use `vm-lab`. When I add another tenant I use that tenant's name, such as `team2`, in the namespace, in the `AppProject` destination, and in the Kustomize `namespace` field.
+The samples use `vm-lab`. When I add another tenant I use that tenant's name, such as `team2`, for the namespace, the service account, the Argo CD project, and the Kustomize `namespace` field.
 
-In the OpenShift console I switch to the **Administrator** perspective, go to **Administration → Namespaces → Create Namespace**, and name it `vm-lab`. I open the namespace YAML and add:
+### The project and the label
+
+In the OpenShift console I switch to the **Administrator** perspective. **Home → Projects → Create Project**, and I name it `vm-lab`. **Administration → Namespaces → Create Namespace** is the same object.
+
+The label goes on the Namespace. The Project page will not take it. If I created the project from **Home → Projects**, I leave that YAML alone. I go to **Home → Search**, set **Resources** to **Namespace**, and open `vm-lab`. The YAML starts with `kind: Namespace`. Under `metadata.labels` I add this line and leave the other labels in place:
 
 ```yaml
 argocd.argoproj.io/managed-by: openshift-gitops
 ```
+
+I click **Save**.
+
+### The service account
+
+This account has no password and I do not create a token for it. Argo CD impersonates it during a sync. The controller already has permission to do that on OpenShift GitOps 1.22, so I do not add a cluster role for impersonation.
+
+I set the project at the top of the console to `vm-lab`. **User Management → ServiceAccounts → Create ServiceAccount**. The name is `vm-lab-gitops`. I leave the other fields empty and click **Create**.
+
+The same object in YAML, if I would rather paste it. **+ → Import YAML**:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vm-lab-gitops
+  namespace: vm-lab
+```
+
+### The role binding
+
+The account can do nothing until a role binding grants it `edit` in this one project. `edit` includes the virtual machine and disk permissions OpenShift Virtualization adds to that role. It does not grant access to any other project, and it is not `cluster-admin`.
+
+**User Management → RoleBindings → Create binding.**
+
+| Field | What I enter |
+|---|---|
+| Binding type | Namespace role binding |
+| Name | `vm-lab-gitops` |
+| Namespace | `vm-lab` |
+| Role name | `edit` |
+| Subject | ServiceAccount |
+| Subject namespace | `vm-lab` |
+| Subject name | `vm-lab-gitops` |
+
+The role list shows many names that contain the letters `edit`. I pick the row whose whole name is `edit`, with the **CR** badge. I leave the top choice on **Namespace role binding**. **Cluster-wide role binding** would grant `edit` in every project.
+
+The same binding in YAML:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vm-lab-gitops
+  namespace: vm-lab
+subjects:
+  - kind: ServiceAccount
+    name: vm-lab-gitops
+    namespace: vm-lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: edit
+```
+
+A person who needs the console gets a second binding. I use the same form, set the subject to their group, and choose `view` or `edit`. Their login is their own user. I still do not hand them a token for `vm-lab-gitops`.
+
+### The login secret
 
 I keep the guest password in a Secret. I do not put it in Git.
 
@@ -317,30 +364,112 @@ patches:
 
 `ssh_pwauth: true` in the cloud-init is what makes that password work over SSH as well as on the console. A public SSH key under `ssh_authorized_keys` is fine to commit. The password is not.
 
-## 4. Connect the repository
+## 4. Create the Argo CD project
 
-I use the deploy token from the GitLab project. Argo CD stores it against that one URL.
+The Argo CD project is what limits this tenant. It names one Git URL, one namespace, and the service account from the previous section. I create it in the Argo CD UI. The YAML at the end of this section is the same object.
+
+### Turn impersonation on once
+
+OpenShift GitOps 1.22 can sync an application as a service account. That behaviour is a Technology Preview in 1.22, and it is off until I enable it. I do this once for the GitOps instance, not once per tenant.
+
+In the OpenShift console I open **Ecosystem → Installed Operators**, set the project to `openshift-gitops`, and open **OpenShift GitOps**. On the **Argo CD** tab I open `openshift-gitops` and switch to **YAML**. Under `spec` I set:
+
+```yaml
+extraConfig:
+  application.sync.impersonation.enabled: "true"
+  application.sync.impersonation.enforced: "false"
+```
+
+I click **Save**. The operator copies those keys into the `argocd-cm` ConfigMap. I leave that ConfigMap alone.
+
+`enabled` makes a sync use the service account named on the Argo CD project. `enforced: "false"` means an application whose project has no service account still syncs as the controller. I had already created another application, so I wanted that fallback. On a cluster where every project names a service account, `enforced: "true"` makes a sync fail until the project has one.
+
+The same change from a shell:
+
+```bash
+oc patch argocd openshift-gitops -n openshift-gitops --type=merge -p '{"spec":{"extraConfig":{"application.sync.impersonation.enabled":"true","application.sync.impersonation.enforced":"false"}}}'
+```
+
+### The project, in the UI
+
+From the OpenShift console I open the application launcher and choose **Cluster Argo CD**. I sign in as `admin`. The password is the `admin` key of the `openshift-gitops-cluster` Secret in `openshift-gitops`.
+
+**Settings → Projects → New Project.**
+
+| Field | What I enter |
+|---|---|
+| Name | `vm-lab` |
+| Description | Virtual machines for vm-lab |
+| Source repositories | the HTTPS URL from the GitLab **Code** button |
+| Destinations, server | `https://kubernetes.default.svc` |
+| Destinations, namespace | `vm-lab` |
+| Destination service account, server | `https://kubernetes.default.svc` |
+| Destination service account, namespace | `vm-lab` |
+| Destination service account | `vm-lab-gitops` |
+
+I remove a `*` if the source list or the cluster resource allow list has one. An empty cluster allow list means this project cannot create cluster-scoped objects. I leave the namespace allow list empty. In this Argo CD version that allows the objects inside `vm-lab`, which is what the sync needs for the virtual machines, the disks, and the policies.
+
+If **New Project** has no destination service account fields, I create the project with the other values and then, on the project page, click **Edit** on the **Destination service accounts** card.
+
+The source value is the URL only. A leading `*` is a wildcard glued to the address, and the application will not match it. I compare the value with the **Code** button before I save.
+
+### The same project in YAML
+
+**+ → Import YAML** in the OpenShift console:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: vm-lab
+  namespace: openshift-gitops
+spec:
+  description: Virtual machines for vm-lab
+  sourceRepos:
+    - https://git.example.com/dragon/team1/vm.git
+  destinations:
+    - namespace: vm-lab
+      server: https://kubernetes.default.svc
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - group: "*"
+      kind: "*"
+  destinationServiceAccounts:
+    - server: https://kubernetes.default.svc
+      namespace: vm-lab
+      defaultServiceAccount: vm-lab-gitops
+```
+
+`destinationServiceAccounts` is the line that makes the sync run as `vm-lab-gitops`. `clusterResourceWhitelist: []` is the empty cluster allow list from the UI. The namespace whitelist is the explicit form of what an empty namespace allow list already allows. I change the Git URL to the one from **Code**.
+
+## 5. Connect the repository
+
+I use the deploy token from the GitLab project. Argo CD stores it against that one URL, and the repository entry belongs to the tenant project from the previous section. A repository saved on the `default` project is invisible to `vm-lab`.
 
 From the OpenShift console I open the application launcher and choose **Cluster Argo CD**. I sign in as `admin`. The password is the `admin` key of the `openshift-gitops-cluster` Secret in `openshift-gitops`.
 
 1. **Settings → Repositories → Connect Repo → VIA HTTPS**.
-2. **Project:** the tenant project, for example `team1`. I only use `default` when I have not created an `AppProject` yet.
-3. **Repository URL:** the HTTPS URL from the GitLab **Code** button. Mine looks like `https://git01.dragon.internal/dragon/dragon-team1-vm.git`. Yours will include your group, for example `https://git.example.com/dragon/team1/vm.git`.
-4. **Username** and **Password:** the deploy-token username and the token.
-5. I turn on **Skip server verification** when the Git certificate is not signed by a CA my cluster trusts. My certificate is self-signed. I still need to renew it, because the browser warning is a separate problem.
+2. **Project:** `vm-lab`. I only use `default` when I have not created an Argo CD project yet.
+3. **Repository URL:** the HTTPS URL from the GitLab **Code** button. The browser page for the project has no `.git` on the end. The clone URL does. Mine looks like `https://git01.dragon.internal/dragon/dragon-team2-vms.git`.
+4. **Username** and **Password:** the deploy-token username and the token. The username looks like `gitlab+deploy-token-3`. I use that, not my IdM login.
+5. I turn on **Skip server verification** when the Git certificate is not signed by a CA my cluster trusts. My certificate is expired as well as self-signed. I still need to renew it, because the browser warning is a separate problem.
 6. I leave LFS, insecure HTTP, and the SSH key fields empty.
 7. I click **Connect**. The tile says **Successful**.
 
+If I open the connection again, Argo CD leaves the password box blank. I type the token again before I save. Saving a blank password clears it.
+
+GitLab answers a bad token, or the wrong URL, with "project not found". A private project uses that sentence when the caller is not allowed to see it. I compare the URL with **Code** before I create another token.
+
 Skip server verification is what I use while the Git certificate is self-signed. The lasting fix is for the cluster to trust the Git server CA.
 
-## 5. Create the application
+## 6. Create the application
 
 In Argo CD I click **Applications → New App**.
 
 | Field | What I enter |
 |---|---|
-| Application Name | `team1-vms` |
-| Project | `team1` |
+| Application Name | `vm-lab-vms` |
+| Project | `vm-lab` |
 | Sync Policy | Manual |
 | Repository URL | the same HTTPS URL |
 | Revision | `main` |
@@ -352,13 +481,13 @@ I leave sync on manual. The application stays **OutOfSync** until I sync it.
 
 I click **Create** and open the application. The tree should list `vm1`, `vm2`, both disks, and `rhel9-8-guest`.
 
-Then I click **Sync**. I leave **Prune**, **Dry run**, and **Force** off. The first sync imports about 30 GiB for each disk. On my hard drives that is the slow part. I let that import finish before I move on. When it finishes, the application is **Healthy** and **Synced**.
+Then I click **Sync**. I leave **Prune**, **Dry run**, and **Force** off. The sync runs as `vm-lab-gitops`. The first sync imports about 30 GiB for each disk. On my hard drives that is the slow part. I let that import finish before I move on. When it finishes, the application is **Healthy** and **Synced**.
 
-In the OpenShift console, **Virtualization → VirtualMachines** shows `vm1` and `vm2` as **Running**. I sign in as `cloud-user` with the break-glass password, from the console or over SSH.
+In the OpenShift console, project `vm-lab`, **Virtualization → VirtualMachines** shows `vm1` and `vm2` as **Running**. I sign in as `cloud-user` with the break-glass password, from the console or over SSH.
 
-On my dev servers the application is named `dragon-team1-vms` and the namespace is `dragon-team1`.
+On my dev servers the application is named `dragon-team2-vms`, the Argo CD project is `dragon-team2`, and the service account is `dragon-team2-gitops`.
 
-## 6. Add another virtual machine
+## 7. Add another virtual machine
 
 When I add `vm3`, I copy `overlay/vm1/` to `overlay/vm3/` and rename the virtual machine and the disk to `vm3` and `vm3-disk`. I change the host name in cloud-init as well.
 
@@ -385,7 +514,7 @@ I then had a choice about how the guests reach each other.
 - Follow [Stay on the pod network](#7-stay-on-the-pod-network) if you want the way I did it first. The guests talk through the virt-launcher addresses. That is the original path, and it is a complete setup on its own.
 - Follow [Use a Layer 2 network instead](#8-use-a-layer-2-network-instead) if you want each guest to have an address you can see inside the operating system. That is the other way I did it. It is also a complete setup. You do not need to work through the pod-network section first.
 
-## 7. Stay on the pod network
+## 8. Stay on the pod network
 
 This is the path I followed first. The files from section 2 are already this network. There is nothing else to change in `vm.yaml`.
 
@@ -439,11 +568,11 @@ spec:
         - podSelector: {}
 ```
 
-I apply that in `vm-lab`. In the guest I allow SSH from my dev servers with `firewalld` and leave the other ports closed. I grant console access with a role in `vm-lab`. I do not hand out cluster-admin for that.
+I apply that in `vm-lab`. In the guest I allow SSH from my dev servers with `firewalld` and leave the other ports closed. Console access for a person is a role binding on their group in `vm-lab`, from [section 3](#3-create-the-openshift-project-the-service-account-and-the-login-secret). I do not hand out cluster-admin for that.
 
 If this is the way you want the guests to talk, you can stop here. The next section is the other way.
 
-## 8. Use a Layer 2 network instead
+## 9. Use a Layer 2 network instead
 
 This is the alternative. I followed it when I wanted each guest to have an address of its own, one I could see with `ip addr` inside the operating system. The address on this network is the one I use between guests.
 
@@ -546,7 +675,7 @@ spec:
             cidr: 192.168.200.0/24
 ```
 
-I apply both in `vm-lab`. In the guest I allow SSH from my dev servers with `firewalld` and leave the other ports closed. I grant console access with a role in `vm-lab`. I do not hand out cluster-admin for that. Guests reach each other on the `192.168.200.0/24` address, which is the address this path is for.
+I apply both in `vm-lab`. In the guest I allow SSH from my dev servers with `firewalld` and leave the other ports closed. Console access for a person is a role binding on their group in `vm-lab`, from [section 3](#3-create-the-openshift-project-the-service-account-and-the-login-secret). I do not hand out cluster-admin for that. Guests reach each other on the `192.168.200.0/24` address, which is the address this path is for.
 
 ## Troubleshooting
 
@@ -554,11 +683,15 @@ If a step does not come out the way the earlier sections describe, this is what 
 
 | What I saw | What it was |
 |---|---|
+| The Project YAML refused `argocd.argoproj.io/managed-by` and said the field is immutable | I had edited the Project. The label belongs on the Namespace. **Home → Search**, resource **Namespace**. |
+| The role list has dozens of names containing `edit` | The role I wanted is the row whose whole name is `edit`, with the **CR** badge. |
 | Sync failed on `kustomize.config.k8s.io/v1beta1` | I had named the file `kustomize.yaml`. Argo CD only builds the directory when it is `kustomization.yaml`. |
 | Repository **Failed**, authentication required | The project was private and I had not saved the deploy token on the Argo CD repository. |
+| Repository **Failed**, project not found | The URL did not match the **Code** button, or the token was for a different project. GitLab uses that sentence for a private project when the caller cannot see it. The project page in a browser has no `.git` on the end. |
 | Web IDE: **You're not allowed to push to this branch** | `main` was protected. I allowed Maintainers to push. Developers use a branch and a merge request. |
-| The Argo CD project refused the repo or the namespace | The `AppProject` URL or destination namespace did not match. The GitLab URL has to be exact, including the group. |
-| `namespaces "vm-lab" not found`, or forbidden on `virtualmachines` | I synced before the project existed and before it had the `argocd.argoproj.io/managed-by=openshift-gitops` label. |
+| I saved the repository and the next sync asked for a password | The edit form shows a blank password. I typed the token again before saving. |
+| The Argo CD project refused the repo or the namespace | The project URL or destination namespace did not match. A source saved as `*https://…` still has the wildcard in the value. |
+| `namespaces "vm-lab" not found`, or forbidden on `virtualmachines` | I synced before the project existed, before the namespace label, or before the service account had the `edit` binding. With impersonation on, the sync runs as that account, so a missing binding fails the sync and leaves the guests unchanged. |
 | Application **Synced**, and the new directory was ignored | I had not added the directory under `resources` in `overlay/kustomization.yaml`. |
 | Every guest showed `10.0.2.2` on the pod-network path | Masquerade was doing what it does. The address I needed was on the virt-launcher pod. |
 | An `l2bridge` change on the first NIC would have left the guest with no address | I had no primary user-defined network, and the project already had pods. On the Layer 2 path I kept `masquerade` on the first NIC and added `team-l2` as a second NIC. |
@@ -570,13 +703,17 @@ If a step does not come out the way the earlier sections describe, this is what 
 |---|---|
 | Cluster | `sno.dragon.internal`, OpenShift 4.22, single node |
 | Virtualization | 4.22.16 |
-| GitOps | 1.22.4, application `dragon-team1-vms`, path `overlay` |
-| GitLab | group `dragon`, private project `dragon-team1-vm`, IdM login, deploy token `argocd` with `read_repository` |
-| Git URL | `https://git01.dragon.internal/dragon/dragon-team1-vm.git` |
-| OpenShift project | `dragon-team1` |
+| GitOps | 1.22.4, impersonation enabled, application `dragon-team2-vms`, path `overlay` |
+| GitLab | group `dragon`, private project `dragon-team2-vms`, IdM login, deploy token `argocd` with `read_repository` |
+| Git URL | `https://git01.dragon.internal/dragon/dragon-team2-vms.git` |
+| OpenShift project | `dragon-team2` |
+| Service account | `dragon-team2-gitops`, namespace role binding to `edit` |
+| Argo CD project | `dragon-team2`, syncs as `dragon-team2-gitops` |
 | Storage class | `lvms-vg1` |
 | Guest image | `registry.redhat.io/rhel9/rhel-guest-image:9.8` |
 | Layer 2 network, on that path only | `team-l2`, `192.168.200.0/24` |
 | Pod network | `10.128.0.0/14` |
 | Service network | `172.30.0.0/16` |
 | Host network | `192.168.1.0/24` |
+
+`dragon-team1` still has the virtual machines from the earlier pass. `team-l2` is in that project. The service-account steps above are the ones I repeated for `dragon-team2`.
